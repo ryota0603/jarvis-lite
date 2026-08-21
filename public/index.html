@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>jarvis-lite</title>
+<style>
+  body {
+    font-family: -apple-system, "Segoe UI", sans-serif;
+    max-width: 640px;
+    margin: 40px auto;
+    padding: 0 16px;
+    background: #0f1115;
+    color: #e6e6e6;
+  }
+  h1 { font-size: 1.2rem; color: #4fd1c5; }
+  #mic {
+    width: 100%;
+    padding: 20px;
+    font-size: 1.1rem;
+    border-radius: 12px;
+    border: none;
+    background: #1f2430;
+    color: #e6e6e6;
+    cursor: pointer;
+  }
+  #mic.listening { background: #4fd1c5; color: #0f1115; }
+  #mic:active { transform: scale(0.98); }
+  .log { margin-top: 24px; }
+  .bubble { padding: 10px 14px; border-radius: 10px; margin: 8px 0; white-space: pre-wrap; }
+  .you { background: #1f2430; }
+  .ai { background: #24313a; border-left: 3px solid #4fd1c5; }
+  #status { color: #888; font-size: 0.85rem; margin-top: 8px; }
+</style>
+</head>
+<body>
+  <h1>jarvis-lite (Phase 0)</h1>
+  <button id="mic">🎙️ 押しながら話す (Push to Talk)</button>
+  <button id="reset" style="width:100%;margin-top:8px;padding:10px;font-size:0.9rem;border-radius:8px;border:none;background:#2a1f24;color:#e6a3a3;cursor:pointer;">会話をリセット</button>
+  <div id="status">準備完了</div>
+  <select id="voiceSelect" style="width:100%;margin-top:10px;padding:8px;background:#1f2430;color:#e6e6e6;border:none;border-radius:8px;"></select>
+  <div class="log" id="log"></div>
+
+<script>
+const micBtn = document.getElementById('mic');
+const logEl = document.getElementById('log');
+const statusEl = document.getElementById('status');
+
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (!SpeechRecognition) {
+  statusEl.textContent = 'このブラウザは音声認識に対応していません(Edge/Chromeを使ってください)';
+  micBtn.disabled = true;
+}
+
+const recognition = SpeechRecognition ? new SpeechRecognition() : null;
+if (recognition) {
+  recognition.lang = 'ja-JP';
+  recognition.interimResults = false;
+  recognition.maxAlternatives = 1;
+}
+
+function addBubble(text, who) {
+  const div = document.createElement('div');
+  div.className = 'bubble ' + who;
+  div.textContent = text;
+  logEl.appendChild(div);
+  div.scrollIntoView({ behavior: 'smooth' });
+}
+
+const voiceSelect = document.getElementById('voiceSelect');
+let jaVoices = [];
+
+function loadVoices() {
+  const all = window.speechSynthesis.getVoices();
+  jaVoices = all.filter(v => v.lang && v.lang.toLowerCase().startsWith('ja'));
+  if (jaVoices.length === 0) return;
+
+  voiceSelect.innerHTML = '';
+  jaVoices.forEach((v, i) => {
+    const opt = document.createElement('option');
+    opt.value = i;
+    // "Natural" / "Online" を含む声が高品質なニューラル音声。名前に出す。
+    const tag = /natural|online/i.test(v.name) ? ' ⭐高品質' : '';
+    opt.textContent = v.name + tag;
+    voiceSelect.appendChild(opt);
+  });
+
+  // 復元 or 自動選択: Natural/Onlineを含む声を優先
+  const saved = localStorage.getItem('jarvisVoiceName');
+  const savedIdx = jaVoices.findIndex(v => v.name === saved);
+  const naturalIdx = jaVoices.findIndex(v => /natural|online/i.test(v.name));
+  voiceSelect.value = savedIdx >= 0 ? savedIdx : (naturalIdx >= 0 ? naturalIdx : 0);
+
+  if (naturalIdx < 0) {
+    statusEl.textContent = '高品質な日本語音声が見つかりません。Windows設定 > 時刻と言語 > 音声 で「Natural」音声の追加を推奨';
+  }
+}
+
+// 多くのブラウザでgetVoices()は初回同期呼び出しだと空配列を返す既知の挙動。
+// voiceschangedイベントを待つ必要がある。
+window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
+loadVoices();
+
+voiceSelect.addEventListener('change', () => {
+  const v = jaVoices[voiceSelect.value];
+  if (v) localStorage.setItem('jarvisVoiceName', v.name);
+});
+
+function speakLocalFallback(text) {
+  window.speechSynthesis.cancel();
+  const utter = new SpeechSynthesisUtterance(text);
+  utter.lang = 'ja-JP';
+  utter.rate = 1.0;
+  utter.pitch = 1.0;
+  const chosen = jaVoices[voiceSelect.value];
+  if (chosen) utter.voice = chosen;
+  window.speechSynthesis.speak(utter);
+}
+
+let currentAudio = null;
+
+async function speak(text) {
+  if (currentAudio) { currentAudio.pause(); currentAudio = null; }
+  try {
+    const res = await fetch('/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    });
+    if (!res.ok) throw new Error('tts endpoint failed: ' + res.status);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    currentAudio = new Audio(url);
+    currentAudio.addEventListener('ended', () => URL.revokeObjectURL(url));
+    await currentAudio.play();
+  } catch (e) {
+    console.warn('Edge TTSに失敗、ブラウザ内蔵音声にフォールバック:', e);
+    speakLocalFallback(text);
+  }
+}
+
+async function sendToClaude(text) {
+  statusEl.textContent = 'Claudeに問い合わせ中...';
+  try {
+    const res = await fetch('/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    });
+    const data = await res.json();
+    if (data.error) {
+      addBubble('[エラー] ' + data.error, 'ai');
+      statusEl.textContent = 'エラーが発生しました';
+      return;
+    }
+    addBubble(data.reply, 'ai');
+    // WebSearch使用時に付与される「Sources:」以降のリンク一覧は
+    // 表示はそのまま、読み上げからだけ除外する(URLを音声で読むと不自然なため)
+    const speakText = data.reply.split(/\n+Sources:/i)[0].trim();
+    speak(speakText);
+    statusEl.textContent = '準備完了';
+  } catch (e) {
+    addBubble('[エラー] ' + e.message, 'ai');
+    statusEl.textContent = '通信エラー';
+  }
+}
+
+let listening = false;
+
+micBtn.addEventListener('mousedown', () => {
+  if (!recognition || listening) return;
+  listening = true;
+  micBtn.classList.add('listening');
+  statusEl.textContent = '聞いています...';
+  recognition.start();
+});
+
+micBtn.addEventListener('mouseup', () => {
+  if (recognition && listening) recognition.stop();
+});
+
+recognition && recognition.addEventListener('result', (e) => {
+  const transcript = e.results[0][0].transcript;
+  addBubble(transcript, 'you');
+  sendToClaude(transcript);
+});
+
+recognition && recognition.addEventListener('end', () => {
+  listening = false;
+  micBtn.classList.remove('listening');
+});
+
+recognition && recognition.addEventListener('error', (e) => {
+  listening = false;
+  micBtn.classList.remove('listening');
+  statusEl.textContent = '音声認識エラー: ' + e.error;
+});
+
+document.getElementById('reset').addEventListener('click', async () => {
+  await fetch('/reset', { method: 'POST' });
+  logEl.innerHTML = '';
+  statusEl.textContent = '会話をリセットしました';
+});
+</script>
+</body>
+</html>
